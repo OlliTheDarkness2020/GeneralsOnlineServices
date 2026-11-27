@@ -47,14 +47,117 @@ namespace GenOnlineService.Controllers
 			AllowOutOfOrderMetadataProperties = true
 		};
 
-		// GeoIP DB is designed to be reused; opening per request is expensive
-		private static readonly DatabaseReader GeoIpReader = new("data/GeoLite2-City.mmdb");
+		private static void QueueChatRateLimited(UserSession session, SharedUserData userData, string scopeType)
+		{
+			if (!userData.TryConsumeChatRateLimitNotice())
+			{
+				return;
+			}
+
+			WebSocketMessage_ModerationNotice message = new()
+			{
+				msg_id = (int)EWebSocketMessageID.MODERATION_NOTICE,
+				action_type = "rate_limit",
+				reason = "Rate limit: Please wait before sending another message.",
+				scope_type = scopeType
+			};
+			session.QueueWebsocketSend(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(message)));
+		}
+
+		private static void QueueModerationCommandResult(
+			UserSession session,
+			UInt64 requestID,
+			bool success,
+			string message,
+			string? errorCode = null)
+		{
+			WebSocketMessage_ModerationCommandResult result = new()
+			{
+				msg_id = (int)EWebSocketMessageID.MODERATION_COMMAND_RESULT,
+				request_id = requestID,
+				success = success,
+				error_code = errorCode,
+				message = message
+			};
+			session.QueueWebsocketSend(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(result)));
+		}
+
+		private async Task ProcessModerationCommand(
+			byte[] payload,
+			UserSession session,
+			SharedUserData userData)
+		{
+			WebSocketMessage_ModerationCommand? command =
+				JsonSerializer.Deserialize<WebSocketMessage_ModerationCommand>(payload, JsonOpts);
+			if (command == null)
+			{
+				return;
+			}
+
+			if (!userData.IsAdmin())
+			{
+				QueueModerationCommandResult(session, command.request_id, false,
+					"You are not allowed to perform moderation actions.", "forbidden");
+				return;
+			}
+
+			if (command.action_type == "kick")
+			{
+				if (!command.target_user_id.HasValue || command.target_user_id.Value == session.m_UserID)
+				{
+					QueueModerationCommandResult(session, command.request_id, false,
+						"Select another online player to kick.", "invalid_target");
+					return;
+				}
+
+				ModerationResult kickResult = await ModerationManager.KickUser(command.target_user_id.Value, command.reason);
+				switch (kickResult.Result)
+				{
+					case EModerationResult.Success:
+						QueueModerationCommandResult(session, command.request_id, true,
+							$"{kickResult.TargetDisplayName} was kicked.");
+						break;
+					case EModerationResult.TargetNotOnline:
+						QueueModerationCommandResult(session, command.request_id, false,
+							"That player is no longer online.", "target_not_online");
+						break;
+					case EModerationResult.ReasonTooLong:
+						QueueModerationCommandResult(session, command.request_id, false,
+							$"The reason must be {ModerationManager.MaximumReasonLength} characters or fewer.", "reason_too_long");
+						break;
+				}
+				return;
+			}
+
+			QueueModerationCommandResult(session, command.request_id, false,
+				"That moderation action is not supported.", "unsupported_action");
+		}
+
+		// GeoIP DB is designed to be reused; opening per request is expensive.
+		// It is gitignored and absent in fresh clones, so a failure to open must
+		// fall back to the lookup defaults rather than fail static init.
+		private static readonly DatabaseReader? GeoIpReader = TryOpenGeoIp();
+
+		private static DatabaseReader? TryOpenGeoIp()
+		{
+			try
+			{
+				return new DatabaseReader("data/GeoLite2-City.mmdb");
+			}
+			catch (Exception ex)
+			{
+				Console.WriteLine($"[WS] GeoIP DB unavailable ({ex.Message}); using fallback coordinates");
+				return null;
+			}
+		}
 
 		private struct WSMessageEnvelope
 		{
 			public int msg_id { get; set; }
 		}
 
+		[Route("/env/{environment}/contract/{contract_version}/ws")]
+		// TODO: Remove the unscoped route after existing clients have migrated.
 		[Route("/ws")]
 		[Authorize(Roles = "GameClient,ChatClient,GameLauncher")]
 		public async Task Get([FromHeader(Name = "is-reconnect")] bool bIsReconnect)
@@ -86,19 +189,22 @@ namespace GenOnlineService.Controllers
 
 			try
 			{
-				var city = GeoIpReader.City(ipAddress);
-
-				ipContinent = city.Continent.Code;
-				ipCountry = city.Country.IsoCode;
-
-				if (city.Location.Longitude != null)
+				if (GeoIpReader != null)
 				{
-					dLongitude = (double)city.Location.Longitude;
-				}
+					var city = GeoIpReader.City(ipAddress);
 
-				if (city.Location.Latitude != null)
-				{
-					dLatitude = (double)city.Location.Latitude;
+					ipContinent = city.Continent.Code;
+					ipCountry = city.Country.IsoCode;
+
+					if (city.Location.Longitude != null)
+					{
+						dLongitude = (double)city.Location.Longitude;
+					}
+
+					if (city.Location.Latitude != null)
+					{
+						dLatitude = (double)city.Location.Latitude;
+					}
 				}
 			}
 			catch
@@ -157,6 +263,11 @@ namespace GenOnlineService.Controllers
 			var buffer = new byte[8196 * 4];
 			WebSocketReceiveResult? receiveResult = null;
 
+			// WebSocket messages can arrive split across multiple frames - they must be reassembled before parsing,
+			// otherwise each fragment is parsed as if it were a whole message and the message is silently lost
+			MemoryStream? fragmentBuffer = null;
+			const int c_MaxReassembledMessageBytes = 8196 * 4 * 8;
+
 			while (webSocket.State == WebSocketState.Open)
 			{
 				bool bDisconnectTest = false;
@@ -174,8 +285,8 @@ namespace GenOnlineService.Controllers
 				}
 				catch (OperationCanceledException)
 				{
-					// No message received in 30s — send a keep-alive pong and continue waiting
-					wsSess.SendPong();
+					// No message received in 30s ï¿½ send a keep-alive pong and continue waiting
+					await wsSess.SendPong();
 					continue;
 				}
 				catch (Exception ex)
@@ -194,7 +305,38 @@ namespace GenOnlineService.Controllers
 				}
 
 				// slice only the valid part, no extra allocation
-				var segment = new ArraySegment<byte>(buffer, 0, receiveResult.Count);
+				ArraySegment<byte> segment;
+				if (!receiveResult.EndOfMessage || fragmentBuffer != null)
+				{
+					fragmentBuffer ??= new MemoryStream();
+
+					if (fragmentBuffer.Length + receiveResult.Count > c_MaxReassembledMessageBytes)
+					{
+						// a client streaming an unbounded message - drop the connection rather than buffer forever
+						fragmentBuffer.Dispose();
+						fragmentBuffer = null;
+
+						using var ctsTooBig = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+						await webSocket.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Message too large", ctsTooBig.Token);
+						break;
+					}
+
+					fragmentBuffer.Write(buffer, 0, receiveResult.Count);
+
+					if (!receiveResult.EndOfMessage)
+					{
+						// wait for the rest of the message
+						continue;
+					}
+
+					segment = new ArraySegment<byte>(fragmentBuffer.ToArray());
+					fragmentBuffer.Dispose();
+					fragmentBuffer = null;
+				}
+				else
+				{
+					segment = new ArraySegment<byte>(buffer, 0, receiveResult.Count);
+				}
 
 				UserSession? sourceUserData = WebSocketManager.GetSessionFromUser(wsSess.m_UserID, wsSess.m_SessionType);
 
@@ -238,9 +380,59 @@ namespace GenOnlineService.Controllers
 			}
 		}
 
+		private static UInt64? GetRoomChangeRequestID(Dictionary<string, JsonElement>? data)
+		{
+			if (data != null
+				&& data.TryGetValue("request_id", out JsonElement requestIDValue)
+				&& requestIDValue.ValueKind == JsonValueKind.Number
+				&& requestIDValue.TryGetUInt64(out UInt64 requestID))
+			{
+				return requestID;
+			}
+
+			return null;
+		}
+
+		private static void ProcessNetworkRoomChange(UserSession session, Dictionary<string, JsonElement>? data)
+		{
+			UInt64? requestID = GetRoomChangeRequestID(data);
+			if (data == null || !data.TryGetValue("room", out JsonElement roomValue))
+			{
+				Console.WriteLine($"Rejected network room selection without a room ID from user {session.m_UserID}.");
+				WebSocketManager.QueueRoomSelectionRejected(session, requestID, null, "A room must be selected.");
+				return;
+			}
+
+			if (roomValue.ValueKind != JsonValueKind.Number || !roomValue.TryGetInt16(out Int16 roomID))
+			{
+				Console.WriteLine($"Rejected invalid network room selection from user {session.m_UserID}; value must be an Int16.");
+				WebSocketManager.QueueRoomSelectionRejected(session, requestID, null, "That room is unavailable.");
+				return;
+			}
+
+			if (!session.TryUpdateSessionNetworkRoom(roomID))
+			{
+				WebSocketManager.QueueRoomSelectionRejected(session, requestID, roomID, "That room is unavailable.");
+				return;
+			}
+
+			if (!requestID.HasValue)
+			{
+				WebSocketManager.QueueLobbyListUpdateForSession(session);
+			}
+			WebSocketManager.QueueRoomSelectionAccepted(session, requestID);
+		}
+
 		private async Task ProcessWSMessage(UserWebSocketInstance sourceWS, UserSession sourceUserSession, WebSocketReceiveResult receiveResult, ArraySegment<byte> buffer)
 		{
 			SharedUserData sourceUserData = WebSocketManager.GetSharedDataForUser(sourceUserSession.m_UserID);
+
+			// shared data can legitimately be gone (session torn down concurrently) - dereferencing it below would
+			// throw straight out of the receive loop and kill the connection
+			if (sourceUserData == null)
+			{
+				return;
+			}
 
 			if (receiveResult.MessageType == WebSocketMessageType.Close)
 			{
@@ -279,7 +471,9 @@ namespace GenOnlineService.Controllers
 			Dictionary<string, JsonElement>? data = null;
 			bool needsData =
 				msgID == EWebSocketMessageID.NETWORK_ROOM_CHANGE_ROOM ||
-				msgID == EWebSocketMessageID.NETWORK_ROOM_MARK_READY;
+				msgID == EWebSocketMessageID.NETWORK_ROOM_MARK_READY
+				|| msgID == EWebSocketMessageID.ANTICHEAT_MESSAGE
+				|| msgID == EWebSocketMessageID.WS_KEEPALIVE_CLIENT;
 
 			if (needsData)
 			{
@@ -307,6 +501,10 @@ namespace GenOnlineService.Controllers
 				{
 					sourceUserSession.SetSubscribedToRealtimeSocialUpdates(false);
 				}
+				else if (msgID == EWebSocketMessageID.MODERATION_COMMAND)
+				{
+					await ProcessModerationCommand(payload.ToArray(), sourceUserSession, sourceUserData);
+				}
 				else if (msgID == EWebSocketMessageID.SOCIAL_FRIEND_CHAT_MESSAGE_CLIENT_TO_SERVER)
 				{
 					WebSocketMessage_Social_FriendChatMessage_Inbound? chatMessage =
@@ -314,6 +512,22 @@ namespace GenOnlineService.Controllers
 
 					if (chatMessage != null)
 					{
+						if (!sourceUserData.TryConsumeChatMessage())
+						{
+							if (sourceUserData.TryConsumeChatRateLimitNotice())
+							{
+								WebSocketMessage_Social_FriendChatMessage_Outbound rateLimitMessage = new()
+								{
+									msg_id = (int)EWebSocketMessageID.SOCIAL_FRIEND_CHAT_MESSAGE_SERVER_TO_CLIENT,
+									source_user_id = sourceUserSession.m_UserID,
+									target_user_id = chatMessage.target_user_id,
+									message = "Rate limit: Please wait before sending another message."
+								};
+								sourceUserSession.QueueWebsocketSend(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(rateLimitMessage)));
+							}
+							return;
+						}
+
 						// must be online & friends
 
 						SharedUserData? targetUserData = WebSocketManager.GetSharedDataForUser(chatMessage.target_user_id);
@@ -365,6 +579,12 @@ namespace GenOnlineService.Controllers
 
 					if (chatMessage != null)
 					{
+						if (!sourceUserData.TryConsumeChatMessage())
+						{
+							QueueChatRateLimited(sourceUserSession, sourceUserData, "room");
+							return;
+						}
+
 						// response
 						WebSocketMessage_NetworkRoomChatMessageOutbound outboundMsg = new WebSocketMessage_NetworkRoomChatMessageOutbound();
 						outboundMsg.msg_id = (int)EWebSocketMessageID.NETWORK_ROOM_CHAT_FROM_SERVER;
@@ -379,7 +599,7 @@ namespace GenOnlineService.Controllers
 						{
 							if (sourceUserData.IsAdmin())
 							{
-								outboundMsg.message = String.Format("[\u2605\u2605GO STAFF\u2605\u2605]    [{0}] {1}", sourceUserData.m_strDisplayName, chatMessage.message);
+								outboundMsg.message = String.Format("[\u2605\u2605GO STAFF\u2605\u2605] [{0}] {1}", sourceUserData.m_strDisplayName, chatMessage.message);
 								outboundMsg.admin = true;
 								outboundMsg.name_change = false;
 							}
@@ -430,11 +650,7 @@ namespace GenOnlineService.Controllers
 				}
 				else if (msgID == EWebSocketMessageID.NETWORK_ROOM_CHANGE_ROOM)
 				{
-					if (data != null && data.ContainsKey("room"))
-					{
-						Int16 roomID = data["room"].GetInt16();
-						await sourceUserSession.UpdateSessionNetworkRoom(roomID);
-					}
+					ProcessNetworkRoomChange(sourceUserSession, data);
 				}
 				else if (msgID == EWebSocketMessageID.NETWORK_ROOM_MARK_READY)
 				{
@@ -580,7 +796,7 @@ namespace GenOnlineService.Controllers
 								}
 
 								sourceUserData.m_strDisplayName = nameChangeRequest.name;
-								await WebSocketManager.MarkRoomMemberListAsDirty(sourceUserSession.networkRoomID);
+								WebSocketManager.MarkRoomMemberListAsDirty(sourceUserSession.networkRoomID);
 							}
 							else
 							{
@@ -647,6 +863,13 @@ namespace GenOnlineService.Controllers
 
 						if (playerLobby != null)
 						{
+							bool isHostAnnouncement = chatMessage.announcement && playerLobby.Owner == sourceUserSession.m_UserID;
+							if (!isHostAnnouncement && !sourceUserData.TryConsumeChatMessage())
+							{
+								QueueChatRateLimited(sourceUserSession, sourceUserData, "lobby");
+								return;
+							}
+
 							// response
 							WebSocketMessage_LobbyChatMessageOutbound outboundMsg = new WebSocketMessage_LobbyChatMessageOutbound();
 							outboundMsg.msg_id = (int)EWebSocketMessageID.LOBBY_CHAT_FROM_SERVER;
@@ -758,7 +981,7 @@ namespace GenOnlineService.Controllers
 									// response
 									WebSocketMessage_StartMatch startCommand = new WebSocketMessage_StartMatch();
 									startCommand.msg_id = (int)EWebSocketMessageID.START_GAME;
-									startCommand.screenshot_url = await S3CredentialManager.GetPresignedURL(EMetadataFileType.FILE_TYPE_SCREENSHOT, EScreenshotType.SCREENSHOT_TYPE_LOADSCREEN, lobbyInfo.MatchID, lobbyMember.UserID, lobbyMember.SlotIndex, lobbyInfo.TimeCreated);
+									startCommand.screenshot_url = await S3CredentialManager.GetPresignedURL(EMetadataFileType.FILE_TYPE_SCREENSHOT, EScreenshotType.SCREENSHOT_TYPE_LOADSCREEN, lobbyInfo.MatchID, lobbyMember.UserID, lobbyMember.SlotIndex, lobbyInfo.TimeCreated) ?? String.Empty;
 
 									// Serialize once before broadcasting
 									byte[] bytesJSON = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(startCommand));
@@ -798,25 +1021,7 @@ namespace GenOnlineService.Controllers
 					lobbyInfo.StartFullMeshConnectivityCheck();
 
 					// start full mesh connectivity checks
-					WebSocketMessage_Simple startCommand = new WebSocketMessage_Simple();
-					startCommand.msg_id = (int)EWebSocketMessageID.FULL_MESH_CONNECTIVITY_CHECK_RESPONSE;
-
-					// Serialize once before broadcasting
-					byte[] bytesJSON = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(startCommand));
-
-					foreach (LobbyMember lobbyMember in lobbyInfo.Members)
-					{
-						if (lobbyMember != null)
-						{
-							if (lobbyMember.GetSession().TryGetTarget(out UserSession? sess))
-							{
-								if (sess != null)
-								{
-									sess.QueueWebsocketSend(bytesJSON);
-								}
-							}
-						}
-					}
+					lobbyInfo.SendFullMeshConnectivityCheckRequestToMembers();
 				}
 				else if (msgID == EWebSocketMessageID.FULL_MESH_CONNECTIVITY_CHECK_RESPONSE)
 				{
@@ -830,7 +1035,7 @@ namespace GenOnlineService.Controllers
 						Lobby? lobby = _lobbyManager.GetLobby(sourceUserSession.currentLobbyID);
 						if (lobby != null)
 						{
-							await lobby.StoreFullMeshConnectivityResponse(sourceUserSession.m_UserID, fullMeshMsg.connectivity_map);
+							await lobby.StoreFullMeshConnectivityResponse(sourceUserSession.m_UserID, fullMeshMsg);
 						}
 					}
 				}
@@ -968,6 +1173,118 @@ namespace GenOnlineService.Controllers
 						else
 						{
 							return;
+						}
+					}
+				}
+				else if (msgID == EWebSocketMessageID.PROBE_RESP)
+				{
+					var lobbyManager = ServiceLocator.Services.GetRequiredService<LobbyManager>();
+					Lobby? lobbyInfo = lobbyManager.GetLobby(sourceUserSession.currentLobbyID);
+
+					if (data != null && data.ContainsKey("timestamp"))
+					{
+						string strExeCRC = data["timestamp"].GetString();
+						sourceUserSession.RegisterExeCRC(strExeCRC);
+
+						if (lobbyInfo != null)
+						{
+							lobbyInfo.RegisterProbeResponse_Type1(sourceUserSession.m_UserID);
+						}
+					}
+					else
+					{
+						if (lobbyInfo != null)
+						{
+							lobbyInfo.RegisterProbeResponse_Malformed_Type1(sourceUserSession.m_UserID);
+						}
+					}
+				}
+				else if (msgID == EWebSocketMessageID.WS_KEEPALIVE_CLIENT)
+				{
+					var lobbyManager = ServiceLocator.Services.GetRequiredService<LobbyManager>();
+					Lobby? lobbyInfo = lobbyManager.GetLobby(sourceUserSession.currentLobbyID);
+
+					if (data != null && data.ContainsKey("resp"))
+					{
+						try
+						{
+							JsonElement respElement = data["resp"];
+							List<List<object>> result = JsonSerializer.Deserialize<List<List<object>>>(respElement.GetRawText(), JsonOpts);
+							//Console.WriteLine("Len: {0}", result.Count);
+
+							foreach (List<object> moduleData in result)
+							{
+								string strFullModulePath = moduleData[0].ToString().Replace('\\', '/').ToLower(); // Fix for linux
+
+								string strModuleFilename = Path.GetFileName(strFullModulePath);
+								string strModulePath = Path.GetDirectoryName(strFullModulePath);
+								int sizeBytes = Convert.ToInt32(moduleData[1].ToString());
+
+								UInt64 mostRecentMatchID = sourceUserSession.GetLatestMatchID();
+
+								// is it whitelisted?
+								bool bShouldFlag = true;
+								if (Program.g_Config != null)
+								{
+									IConfiguration? acSettings = Program.g_Config.GetSection("AC");
+
+									if (acSettings != null)
+									{
+										List<string>? lstAllowedModules = acSettings.GetSection("allowed_modules").Get<List<string>>();
+										List<string>? lstAllowedModulePaths = acSettings.GetSection("allowed_module_paths").Get<List<string>>();
+
+										if (lstAllowedModules != null)
+										{
+											if (lstAllowedModules.Contains(strModuleFilename))
+											{
+												bShouldFlag = false;
+											}
+										}
+
+										if (lstAllowedModulePaths != null)
+										{
+											foreach (string strAllowedDir in lstAllowedModulePaths)
+											{
+												if (strModulePath.StartsWith(strAllowedDir))
+												{
+													bShouldFlag = false;
+												}
+											}
+										}
+									}
+								}
+
+								if (bShouldFlag)
+								{
+									await using var db = await _dbFactory.CreateDbContextAsync();
+									await Database.AntiCheat.FlagAccountForReview_Module(
+										db,
+										sourceUserSession.m_UserID,
+										mostRecentMatchID,
+										strModuleFilename,
+										strModulePath,
+										sizeBytes);
+								}
+							}
+
+							if (lobbyInfo != null)
+							{
+								lobbyInfo.RegisterProbeResponse_Type2(sourceUserSession.m_UserID);
+							}
+						}
+						catch
+						{
+							if (lobbyInfo != null)
+							{
+								lobbyInfo.RegisterProbeResponse_Malformed_Type2(sourceUserSession.m_UserID);
+							}
+						}
+					}
+					else
+					{
+						if (lobbyInfo != null)
+						{
+							lobbyInfo.RegisterProbeResponse_Malformed_Type2(sourceUserSession.m_UserID);
 						}
 					}
 				}

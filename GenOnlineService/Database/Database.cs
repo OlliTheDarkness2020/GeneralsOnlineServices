@@ -31,6 +31,7 @@ public class AppDbContext : DbContext
 	public DbSet<ServiceStat> ServiceStats => Set<ServiceStat>();
 	public DbSet<PendingLogin> PendingLogins => Set<PendingLogin>();
 	public DbSet<MatchHistoryEntry> MatchHistory => Set<MatchHistoryEntry>();
+	public DbSet<ExternalPublicationEntry> ExternalPublications => Set<ExternalPublicationEntry>();
 	public DbSet<UserStatsEntry> UserStats => Set<UserStatsEntry>();
 
 	public DbSet<FriendEntry> Friends => Set<FriendEntry>();
@@ -39,6 +40,12 @@ public class AppDbContext : DbContext
 
 	public DbSet<FriendRequestEntry> FriendRequests => Set<FriendRequestEntry>();
 	public DbSet<ConnectionOutcome> ConnectionOutcomes => Set<ConnectionOutcome>();
+	public DbSet<UserTokenState> UserTokenStates => Set<UserTokenState>();
+
+	public DbSet<AcReviewCrc> AcReviewsCrc => Set<AcReviewCrc>();
+	public DbSet<AcReviewModule> AcReviewsModules => Set<AcReviewModule>();
+	public DbSet<AcReviewNewAccountGame> AcReviewsNewAccountGames => Set<AcReviewNewAccountGame>();
+	public DbSet<AcReviewProbe> AcReviewsProbes => Set<AcReviewProbe>();
 
 	public AppDbContext(DbContextOptions<AppDbContext> options)
 		: base(options)
@@ -59,10 +66,16 @@ public class AppDbContext : DbContext
 		modelBuilder.ApplyConfiguration(new ServiceStatsConfiguration());
 		modelBuilder.ApplyConfiguration(new PendingLoginConfiguration());
 		modelBuilder.ApplyConfiguration(new MatchHistoryConfiguration());
+		modelBuilder.ApplyConfiguration(new ExternalPublicationConfiguration());
 		modelBuilder.ApplyConfiguration(new UserStatsConfiguration());
 		modelBuilder.ApplyConfiguration(new FriendConfiguration());
 		modelBuilder.ApplyConfiguration(new FriendRequestConfiguration());
 		modelBuilder.ApplyConfiguration(new BlockedUserConfiguration());
 		modelBuilder.ApplyConfiguration(new ConnectionOutcomeConfiguration());
+		modelBuilder.ApplyConfiguration(new UserTokenStateConfiguration());
+		modelBuilder.ApplyConfiguration(new AcReviewCrcConfiguration());
+		modelBuilder.ApplyConfiguration(new AcReviewModuleConfiguration());
+		modelBuilder.ApplyConfiguration(new AcReviewNewAccountGameConfiguration());
+		modelBuilder.ApplyConfiguration(new AcReviewProbeConfiguration());
 	}
 }

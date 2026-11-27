@@ -19,7 +19,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using MySqlX.XDevAPI.Common;
 using System;
 using System.Net;
 using System.Security.Cryptography;
@@ -41,12 +40,14 @@ namespace GenOnlineService.Controllers.LoginWithToken
 		public string refresh_token { get; set; } = "";
 		public Int64 user_id { get; set; } = -1;
 		public string display_name { get; set; } = "";
+		public string ban_reason { get; set; } = "";
 
 		public string ws_uri { get; set; } = "";
 	}
 
 	[ApiController]
 	[Authorize(Roles = "GameClient,ChatClient,GameLauncher")]
+	[RefreshTokenEndpoint]
 	[Route("env/{environment}/contract/{contract_version}/[controller]")]
 	public class LoginWithToken : ControllerBase
 	{
@@ -59,24 +60,23 @@ namespace GenOnlineService.Controllers.LoginWithToken
 
 		[HttpPost(Name = "PostLoginWithToken")]
 		//public async Task<APIResult> Post([FromHeader(Name = "CF-Connecting-IP")] string? ipAddress)
-		public async Task<APIResult> Post()
+		public async Task<APIResult> Post(
+			[FromRoute] string environment,
+			[FromRoute(Name = "contract_version")] string contractVersion)
 		{
 			using (var reader = new StreamReader(HttpContext.Request.Body))
 			{
 				string jsonData = await reader.ReadToEndAsync();
 
-				bool bSecureWS = true;
-				//if (ipCountry2LISO.ToLower() == "ru")
-				{
-					//bSecureWS = false;
-				}
-
-				POST_LoginWithToken_Result result = (POST_LoginWithToken_Result)await Post_InternalHandler(jsonData, IPHelpers.NormalizeIP(HttpContext.Connection.RemoteIpAddress?.ToString()), bSecureWS);
+				POST_LoginWithToken_Result result = (POST_LoginWithToken_Result)await Post_InternalHandler(
+					jsonData,
+					IPHelpers.NormalizeIP(HttpContext.Connection.RemoteIpAddress?.ToString()),
+					Program.BuildWebSocketUrl(Request, environment, contractVersion));
 				return result;
 			}
 		}
 
-		public async Task<APIResult> Post_InternalHandler(string jsonData, string ipAddr, bool bSecureWS, bool bWasMonitor = false)
+		public async Task<APIResult> Post_InternalHandler(string jsonData, string ipAddr, string webSocketUrl, bool bWasMonitor = false)
 		{
 			if (bWasMonitor)
 			{
@@ -105,8 +105,9 @@ namespace GenOnlineService.Controllers.LoginWithToken
 					byte[] respNonce = new byte[32];
 					using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) { rng.GetBytes(respNonce); }
 
-					// TODO_JWT: Look refresh token up in the revoked list
-					// TODO_JWT: invalidate old refresh and session tokens
+					// The refresh token that got us here was already checked against the current
+					// stored jti during authentication; issuing below rotates it so the presented
+					// token can't be used again.
 
 					// If you reach here, the refresh token was valid because auth happens globally
 					if (Program.g_tokenGenerator != null)
@@ -120,17 +121,22 @@ namespace GenOnlineService.Controllers.LoginWithToken
 						// Game clients should register the user device
 						if (sessionType == EUserSessionType.GameClient)
 						{
-							string hwid_0 = data.ContainsKey("reserved_0") ? data["reserved_0"].ToString() : "NONE";
-							string hwid_1 = data.ContainsKey("reserved_1") ? data["reserved_1"].ToString() : "NONE";
-							string hwid_2 = data.ContainsKey("reserved_2") ? data["reserved_2"].ToString() : "NONE";
+							string hwid_0 = data.ContainsKey("machine_guid") ? data["machine_guid"].ToString() : "NONE";
+							string hwid_1 = data.ContainsKey("mac_addr") ? data["mac_addr"].ToString() : "NONE";
+							string hwid_2 = data.ContainsKey("vol_serial") ? data["vol_serial"].ToString() : "NONE";
 							await Database.UserDevices.RegisterUserDevice(db, user_id, hwid_0, hwid_1, hwid_2, ipAddr);
 						}
 
 						// ban check
-						bool bIsBanned = await Database.Users.IsUserBanned(db, user_id);
-						if (bIsBanned)
+						UserBanStatus? banStatus = await Database.Users.GetUserBanStatus(db, user_id);
+						if (banStatus?.IsBanned == true)
 						{
+							// kill every token they hold, not just this request
+							await TokenRevocationManager.RevokeAllTokensForUser(user_id, "user is banned");
+							await ModerationManager.DisconnectUser(user_id, EModerationAction.Ban, banStatus.BanReason);
+
 							result.result = EPendingLoginState.LoginFailed;
+							result.ban_reason = banStatus.BanReason;
 							Response.StatusCode = (int)HttpStatusCode.Locked;
 							return result;
 						}
@@ -148,17 +154,26 @@ namespace GenOnlineService.Controllers.LoginWithToken
 						// extend token
 						// TODO_TODAY_JWT: just get clientID from token
 						var sessiontoken = Program.g_tokenGenerator.GenerateToken(strDisplayName, user_id, ipAddr, Program.JwtTokenGenerator.ETokenType.Session, clientID, sessionType, bIsAdmin);
-						var refreshtoken = Program.g_tokenGenerator.GenerateToken(strDisplayName, user_id, ipAddr, Program.JwtTokenGenerator.ETokenType.Refresh, clientID, sessionType, false);
+						var refreshtoken = Program.g_tokenGenerator.GenerateToken(strDisplayName, user_id, ipAddr, Program.JwtTokenGenerator.ETokenType.Refresh, clientID, sessionType, false, out string refreshJti);
+
+						// rotation: only this refresh token is accepted from now on
+						await TokenRevocationManager.OnTokensIssued(user_id, sessionType, refreshJti);
+
 						result.session_token = sessiontoken;
 						result.refresh_token = refreshtoken;
 
 						result.user_id = user_id;
 						result.display_name = strDisplayName;
 
-						result.ws_uri = Program.GetWebSocketAddress(bSecureWS);
+						result.ws_uri = webSocketUrl;
 
-						// clear cached data, its a refresh websocket connection
-						WebSocketManager.ClearDataFromUser(user_id, sessionType);
+						// This endpoint re-establishes a session, so tear down any state the previous
+						// one left behind (lobby membership, matchmaking, cached session data). Must
+						// be awaited - the response below hands the client a ws_uri and it will
+						// reconnect immediately, so a fire-and-forget teardown can race that new
+						// session and destroy it. Clients that only need to rotate an expiring token
+						// must use the RefreshToken endpoint instead, which leaves state intact.
+						await WebSocketManager.ClearDataFromUser(user_id, sessionType);
 					}
 					else
 					{

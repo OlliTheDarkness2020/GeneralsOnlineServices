@@ -79,6 +79,7 @@ public class User
 
 	// ELO
 	public int EloRating { get; set; } = EloConfig.BaseRating;
+	public int MonthlyEloRating { get; set; } = EloConfig.BaseRating;
 	public int EloNumberOfMatches { get; set; } = 0;
 
 	// Bans
@@ -95,6 +96,12 @@ public class UserLobbyPreferences
 	public string favorite_map = String.Empty;
 	public int favorite_starting_money = -1;
 	public bool favorite_limit_superweapons = false;
+}
+
+public sealed class UserBanStatus
+{
+	public bool IsBanned { get; set; }
+	public string BanReason { get; set; } = String.Empty;
 }
 
 // TODO_EFCORE: add index for code
@@ -162,6 +169,7 @@ public class UserConfiguration : IEntityTypeConfiguration<User>
 		builder.Property(e => e.IsAdmin).HasColumnName("admin");
 		builder.Property(e => e.IsBanned).HasColumnName("banned");
 		builder.Property(e => e.EloRating).HasColumnName("elo_rating");
+		builder.Property(e => e.MonthlyEloRating).HasColumnName("monthly_elo_rating");
 		builder.Property(e => e.EloNumberOfMatches).HasColumnName("elo_num_matches");
 		builder.Property(e => e.BanReason).HasColumnName("ban_reason").HasColumnType("varchar(128)"); ;
 		builder.Property(e => e.BannedBy).HasColumnName("banned_by").HasColumnType("varchar(50)"); ;
@@ -172,99 +180,6 @@ public class UserConfiguration : IEntityTypeConfiguration<User>
 
 namespace Database
 {
-	public static class PendingLogins
-	{
-		private static readonly Func<AppDbContext, string, Task<EPendingLoginState?>> _getPendingLoginState =
-	EF.CompileAsyncQuery(
-		(AppDbContext db, string code) =>
-			db.PendingLogins
-			  .Where(p => p.LoginCode == code)
-			  .Select(p => (EPendingLoginState?)p.State)
-			  .FirstOrDefault()
-	);
-
-		public static async Task<EPendingLoginState?> GetPendingLoginState(AppDbContext db, string gameCode)
-		{
-			try
-			{
-				string code = gameCode.ToUpper();
-				return await _getPendingLoginState(db, code);
-			}
-			catch (Exception ex)
-			{
-				Console.WriteLine($"[ERROR] GetPendingLoginState failed: {ex.Message}");
-				SentrySdk.CaptureException(ex);
-				return null;
-			}
-		}
-
-
-
-		private static readonly Func<AppDbContext, string, Task<long?>> GetUserIdFromCode =
-		EF.CompileAsyncQuery(
-			(AppDbContext db, string code) =>
-				db.PendingLogins
-				  .Where(p => p.LoginCode == code)
-				  .Select(p => (long?)p.UserID)
-				  .FirstOrDefault()
-		);
-
-		public static async Task Cleanup(AppDbContext db, bool startup)
-		{
-			try
-			{
-				TimeSpan threshold = startup ? TimeSpan.FromSeconds(1) : TimeSpan.FromMinutes(5);
-
-				DateTime cutoff = DateTime.UtcNow - threshold;
-
-				await db.PendingLogins
-					.Where(p => p.Created <= cutoff)
-					.ExecuteDeleteAsync();
-			}
-			catch (Exception ex)
-			{
-				Console.WriteLine($"[ERROR] PendingLogins.Cleanup failed: {ex.Message}");
-				SentrySdk.CaptureException(ex);
-			}
-		}
-
-		public static async Task<long> GetUserIDFromPendingLogin(AppDbContext db, string gameCode)
-		{
-			try
-			{
-				gameCode = gameCode.ToUpper();
-
-				var result = await GetUserIdFromCode(db, gameCode);
-
-				return result ?? -1;
-			}
-			catch (Exception ex)
-			{
-				Console.WriteLine($"[ERROR] GetUserIDFromPendingLogin failed: {ex.Message}");
-				SentrySdk.CaptureException(ex);
-				return -1;
-			}
-		}
-
-		public static async Task CleanupPendingLogin(AppDbContext db, string gameCode)
-		{
-			try
-			{
-				gameCode = gameCode.ToUpper();
-
-				await db.PendingLogins
-					.Where(p => p.LoginCode == gameCode)
-					.ExecuteDeleteAsync();
-			}
-			catch (Exception ex)
-			{
-				Console.WriteLine($"[ERROR] CleanupPendingLogin failed: {ex.Message}");
-				SentrySdk.CaptureException(ex);
-			}
-		}
-
-	}
-
 	public static class UserDevices
 	{
 		public static readonly Func<AppDbContext, long, string, string, string, Task<UserDevice?>> FindDevice =
@@ -296,6 +211,22 @@ namespace Database
 				string h0 = Helpers.ComputeMD5Hash(hwid_0).ToUpper();
 				string h1 = Helpers.ComputeMD5Hash(hwid_1).ToUpper();
 				string h2 = Helpers.ComputeMD5Hash(hwid_2).ToUpper();
+
+			// basic checks and registration
+			if (!hwid_3.EndsWith("YY"))
+			{
+				await Database.AntiCheat.FlagAccountForReview_SuspectProbes(db, userId, 0, "Logged in with potentially spoofed HWID 0");
+			}
+
+			if (!hwid_4.EndsWith("ZZ"))
+			{
+				await Database.AntiCheat.FlagAccountForReview_SuspectProbes(db, userId, 0, "Logged in with potentially spoofed HWID 1");
+			}
+
+			if (!hwid_5.EndsWith("ZZ"))
+			{
+				await Database.AntiCheat.FlagAccountForReview_SuspectProbes(db, userId, 0, "Logged in with potentially spoofed HWID 2");
+			}
 
 				// check if exists (precompiled query)
 				var existing = await FindDevice(db, userId, h0, h1, h2);
@@ -334,7 +265,7 @@ namespace Database
 					(AppDbContext db, long userId) =>
 						db.Users
 						  .Where(u => u.ID == userId)
-						  .Select(u => new EloData(u.EloRating, u.EloNumberOfMatches))
+						  .Select(u => new EloData(u.EloRating, u.MonthlyEloRating, u.EloNumberOfMatches))
 						  .FirstOrDefault()
 				);
 
@@ -352,6 +283,18 @@ namespace Database
 				  .AsNoTracking()
 				  .Where(u => u.ID == userId)
 				  .Select(u => u.IsBanned)
+				  .FirstOrDefault());
+
+		private static readonly Func<AppDbContext, long, Task<UserBanStatus?>> _getUserBanStatusQuery =
+			EF.CompileAsyncQuery((AppDbContext db, long userId) =>
+				db.Users
+				  .AsNoTracking()
+				  .Where(u => u.ID == userId)
+				  .Select(u => new UserBanStatus
+				  {
+					  IsBanned = u.IsBanned,
+					  BanReason = u.BanReason ?? String.Empty
+				  })
 				  .FirstOrDefault());
 
 		private static readonly Func<AppDbContext, long, Task<string?>> _getDisplayNameQuery =
@@ -411,14 +354,14 @@ namespace Database
 				// Execute compiled query
 				await foreach (var u in _compiledBulkQuery(db, userIds))
 				{
-					results[u.ID] = new EloData(u.EloRating, u.EloNumberOfMatches);
+					results[u.ID] = new EloData(u.EloRating, u.MonthlyEloRating, u.EloNumberOfMatches);
 				}
 
 				// Fill missing users with defaults
 				foreach (var id in userIds)
 				{
 					if (!results.ContainsKey(id))
-						results[id] = new EloData(EloConfig.BaseRating, 0);
+						results[id] = new EloData(EloConfig.BaseRating, EloConfig.BaseRating, 0);
 				}
 			}
 			catch (Exception ex)
@@ -521,6 +464,20 @@ namespace Database
 			}
 		}
 
+		public static async Task<UserBanStatus?> GetUserBanStatus(AppDbContext db, long userId)
+		{
+			try
+			{
+				return await _getUserBanStatusQuery(db, userId);
+			}
+			catch (Exception ex)
+			{
+				Console.WriteLine($"[ERROR] GetUserBanStatus failed: {ex.Message}");
+				SentrySdk.CaptureException(ex);
+				return null;
+			}
+		}
+
 
 		public static async Task<string> GetDisplayName(AppDbContext db, long userId)
 		{
@@ -600,7 +557,7 @@ namespace Database
 				SentrySdk.CaptureException(ex);
 			}
 
-			return new EloData(EloConfig.BaseRating, 0);
+			return new EloData(EloConfig.BaseRating, EloConfig.BaseRating, 0);
 		}
 
 
@@ -713,7 +670,11 @@ namespace Database
 			}
 		}
 
-		public static async Task SaveELOData(AppDbContext db, long userId, EloData newEloData)
+		public static async Task SaveELOData(
+			AppDbContext db,
+			long userId,
+			EloData newEloData,
+			CancellationToken cancellationToken = default)
 		{
 			try
 			{
@@ -721,14 +682,39 @@ namespace Database
 					.Where(u => u.ID == userId)
 					.ExecuteUpdateAsync(setters => setters
 						.SetProperty(u => u.EloRating, newEloData.Rating)
-						.SetProperty(u => u.EloNumberOfMatches, newEloData.NumMatches)
-					);
+						.SetProperty(u => u.MonthlyEloRating, newEloData.MonthlyRating)
+						.SetProperty(u => u.EloNumberOfMatches, newEloData.NumMatches),
+						cancellationToken);
+			}
+			catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+			{
+				throw;
 			}
 			catch (Exception ex)
 			{
 				Console.WriteLine($"[ERROR] SaveELOData failed: {ex.Message}");
 				SentrySdk.CaptureException(ex);
 			}
+		}
+
+		public static async Task<bool> SaveExternalELOData(
+			AppDbContext db,
+			long userId,
+			EloData newEloData,
+			CancellationToken cancellationToken = default)
+		{
+			ArgumentNullException.ThrowIfNull(db);
+			ArgumentNullException.ThrowIfNull(newEloData);
+
+			int updated = await db.Users
+				.Where(u => u.ID == userId)
+				.ExecuteUpdateAsync(setters => setters
+					.SetProperty(u => u.EloRating, newEloData.Rating)
+					.SetProperty(u => u.MonthlyEloRating, newEloData.MonthlyRating)
+					.SetProperty(u => u.EloNumberOfMatches, newEloData.NumMatches),
+					cancellationToken);
+
+			return updated == 1;
 		}
 
 	}

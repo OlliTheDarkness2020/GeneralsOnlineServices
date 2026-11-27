@@ -22,8 +22,6 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
-using MySqlX.XDevAPI.Common;
-using Org.BouncyCastle.Tls;
 using System;
 using System.Net;
 using System.Net.WebSockets;
@@ -120,7 +118,7 @@ namespace GenOnlineService.Controllers
 
 		[HttpDelete]
 		[Authorize(Roles = "GameClient")]
-		public void Delete()
+		public async Task Delete()
 		{
 			Int64 user_id = TokenHelper.GetUserID(this);
 			EUserSessionType sessionType = TokenHelper.GetSessionType(this);
@@ -130,7 +128,7 @@ namespace GenOnlineService.Controllers
 
 				if (playerSession != null)
 				{
-					MatchmakingManager.DeregisterPlayer(playerSession);
+					await MatchmakingManager.DeregisterPlayer(playerSession);
 				}
 			}
 		}

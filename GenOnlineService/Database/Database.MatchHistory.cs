@@ -19,7 +19,6 @@
 using GenOnlineService;
 using GenOnlineService.Controllers;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Microsoft.EntityFrameworkCore.Query;
 using System;
@@ -41,14 +40,16 @@ public class MatchHistoryEntry
 	public string MapName { get; set; } = string.Empty;
 	public bool MapOfficial { get; set; }
 	public string MatchRosterType { get; set; } = string.Empty;
+	public ELobbyType? LobbyType { get; set; } = null;
 	public bool VanillaTeams { get; set; }
 	public uint StartingCash { get; set; }
 	public bool LimitSuperweapons { get; set; }
 	public bool TrackStats { get; set; }
 	public bool AllowObservers { get; set; }
 	public ushort MaxCamHeight { get; set; }
+	public uint ExeCRC { get; set; }
+	public uint IniCRC { get; set; }
 	public string? MapPath { get; set; }
-
 	// JSON slots
 	public string? MemberSlot0 { get; set; }
 	public string? MemberSlot1 { get; set; }
@@ -106,6 +107,11 @@ public class MatchHistoryConfiguration : IEntityTypeConfiguration<MatchHistoryEn
 			.HasMaxLength(32)
 			.HasDefaultValue("");
 
+		entity.Property(e => e.LobbyType)
+			.HasColumnName("lobby_type")
+			.HasConversion<byte?>()
+			.HasColumnType("tinyint unsigned");
+
 		entity.Property(e => e.VanillaTeams)
 			.HasColumnName("vanilla_teams");
 
@@ -126,6 +132,14 @@ public class MatchHistoryConfiguration : IEntityTypeConfiguration<MatchHistoryEn
 			.HasColumnName("max_cam_height")
 			.HasColumnType("smallint unsigned");
 
+		entity.Property(e => e.ExeCRC)
+			.HasColumnName("exe_crc")
+			.HasColumnType("int unsigned");
+
+		entity.Property(e => e.IniCRC)
+			.HasColumnName("ini_crc")
+			.HasColumnType("int unsigned");
+
 		entity.Property(e => e.MapPath)
 			.HasColumnName("map_path")
 			.HasMaxLength(128);
@@ -139,6 +153,31 @@ public class MatchHistoryConfiguration : IEntityTypeConfiguration<MatchHistoryEn
 				.HasCharSet("utf8mb4")
 				.HasCollation("utf8mb4_bin");
 		}
+	}
+}
+
+public class ExternalPublicationEntry
+{
+	public long MatchId { get; set; }
+	public DateTime? NextAttemptAt { get; set; }
+	public DateTime? PublishedAt { get; set; }
+	public int Attempts { get; set; }
+	public string? LastError { get; set; }
+}
+
+public class ExternalPublicationConfiguration : IEntityTypeConfiguration<ExternalPublicationEntry>
+{
+	public void Configure(EntityTypeBuilder<ExternalPublicationEntry> entity)
+	{
+		entity.ToTable("external_publication");
+		entity.HasKey(e => e.MatchId);
+		entity.Property(e => e.MatchId).HasColumnName("match_id").ValueGeneratedNever();
+		entity.Property(e => e.NextAttemptAt).HasColumnName("next_attempt_at").HasColumnType("datetime");
+		entity.Property(e => e.PublishedAt).HasColumnName("published_at").HasColumnType("datetime");
+		entity.Property(e => e.Attempts).HasColumnName("attempts").HasDefaultValue(0);
+		entity.Property(e => e.LastError).HasColumnName("last_error").HasMaxLength(512);
+		entity.HasIndex(e => new { e.PublishedAt, e.NextAttemptAt })
+			.HasDatabaseName("ix_external_publication_pending");
 	}
 }
 
@@ -201,6 +240,10 @@ namespace GenOnlineService
 
 		[JsonConverter(typeof(BoolFromIntConverter))]
 		public bool won { get; set; } = false;                // tinyint(4) DEFAULT NULL
+		
+        [JsonConverter(typeof(BoolFromIntConverter))]
+		public bool desynced {get; set; } = false;
+
 		public List<MemberMetadataModel> metadata { get; set; } = new List<MemberMetadataModel>();
 
 		public MatchdataMemberModel()
@@ -211,6 +254,8 @@ namespace GenOnlineService
 
 namespace Database
 {
+	public readonly record struct ExternalPublicationWorkItem(long MatchId, int Attempt);
+
 	// TODO_EFCORE: Consider moving to zero-serialization model
 	public static class MatchHistory
 	{
@@ -279,7 +324,11 @@ namespace Database
 
 
 
-		private static async Task<string?> _getMemberSlot(AppDbContext db, long matchId, int slotIndex)
+		private static async Task<string?> _getMemberSlot(
+			AppDbContext db,
+			long matchId,
+			int slotIndex,
+			CancellationToken cancellationToken = default)
 		{
 			if (slotIndex < 0 || slotIndex > 7)
 				return null;
@@ -287,7 +336,7 @@ namespace Database
 			return await db.MatchHistory
 				.Where(m => m.MatchId == matchId)
 				.Select(_slotSelectors[slotIndex])
-				.FirstOrDefaultAsync();
+				.FirstOrDefaultAsync(cancellationToken);
 		}
 
 
@@ -323,7 +372,8 @@ namespace Database
 	int unitsKilled,
 	int unitsLost,
 	int totalMoney,
-	bool won)
+	bool won,
+	bool desynced)
 		{
 			if (slotIndex < 0 || slotIndex > 7)
 				return;
@@ -351,6 +401,7 @@ namespace Database
 				model.units_lost = unitsLost;
 				model.total_money = totalMoney;
 				model.won = won;
+				model.desynced = desynced;
 
 				// 4. Serialize back
 				string updatedJson = JsonSerializer.Serialize(model);
@@ -445,7 +496,10 @@ namespace Database
 					jsonSlots[member.SlotIndex] = JsonSerializer.Serialize(model);
 
 					// Observers are not active players
-					if (model.side != Constants.OBSERVER_SIDE_VALUE)
+					// This function runs at the start of a match, before observers are assigned
+					// their actual side value. Observers have PLAYERTEMPLATE_RANDOM (-2) at this
+					// point, so use that value to identify and exclude them.
+					if (model.side != -2)
 					{
 						if (playersPerTeam.ContainsKey(model.team))
 						{
@@ -470,12 +524,15 @@ namespace Database
 					MapPath = lobby.MapPath,
 					MapOfficial = lobby.IsMapOfficial,
 					MatchRosterType = rosterType,
+					LobbyType = lobby.LobbyType,
 					VanillaTeams = lobby.IsVanillaTeamsOnly,
 					StartingCash = lobby.StartingCash,
 					LimitSuperweapons = lobby.IsLimitSuperweapons,
 					TrackStats = lobby.IsTrackingStats,
 					AllowObservers = lobby.AllowObservers,
 					MaxCamHeight = lobby.MaximumCameraHeight,
+					ExeCRC = lobby.ExeCRC,
+					IniCRC = lobby.IniCRC,
 
 					MemberSlot0 = jsonSlots[0],
 					MemberSlot1 = jsonSlots[1],
@@ -506,9 +563,51 @@ namespace Database
 			}
 		}
 
+		/// <summary>
+		/// The slots allowed to win the timestamp fallback below. A player who reported won=false has
+		/// conceded, so when they disconnected says nothing about the result - drop them and let the
+		/// remaining player take it. Only a reported LOSS drops a player: a reported win that never
+		/// reached the row is why we are in this fallback at all, and must not count against them.
+		///
+		/// 1v1 only. In teams or FFA a concession does not identify a winner, so those keep comparing
+		/// every active slot as before. Same if every player conceded, or if none did - there is either
+		/// nothing left to choose between or nothing to go on.
+		/// </summary>
+		public static List<int> BuildFallbackCandidates(
+			IReadOnlyDictionary<int, MatchdataMemberModel> members,
+			string strMatchRosterType,
+			IReadOnlyDictionary<Int64, bool> reportedOutcomes)
+		{
+			// Observers and AI/placeholder slots (user_id <= 0) never quit the game and must not be
+			// selected as "last to leave = winner" - the same filter the fallback loop applies.
+			List<int> lstActiveSlots = new();
+			List<int> lstCandidateSlots = new();
+
+			foreach (var member in members)
+			{
+				if (member.Value.side == Constants.OBSERVER_SIDE_VALUE || member.Value.user_id <= 0)
+					continue;
+
+				lstActiveSlots.Add(member.Key);
+
+				if (reportedOutcomes.TryGetValue(member.Value.user_id, out bool bReportedWon) && !bReportedWon)
+					continue;
+
+				lstCandidateSlots.Add(member.Key);
+			}
+
+			// Roster type was computed back at match start, so leaving early cannot change it. The slot
+			// count is checked too, in case the stored value and the actual slots disagree.
+			if (strMatchRosterType != "1v1" || lstActiveSlots.Count != 2)
+				return lstActiveSlots;
+
+			return lstCandidateSlots.Count > 0 ? lstCandidateSlots : lstActiveSlots;
+		}
+
 		public static async Task DetermineLobbyWinnerIfNotPresent(
-	AppDbContext db,
-	GenOnlineService.Lobby lobby)
+		AppDbContext db,
+		GenOnlineService.Lobby lobby,
+		CancellationToken cancellationToken = default)
 		{
 			if (lobby == null || lobby.MatchID == 0)
 				return;
@@ -533,7 +632,22 @@ namespace Database
 					}
 				}
 
-				// 3. Build winner groups from active, non-observer members.
+				// 3. Check if any member reported a desync. If so, mark all non-observer members as losers which the
+				//    ExternalLeaderboardClient interprets as a No Result
+				bool anyDesync = members.Values.Any(m => m.desynced);
+				if (anyDesync)
+				{
+					foreach (var kv in members)
+					{
+						if (kv.Value.side == Constants.OBSERVER_SIDE_VALUE)
+							continue;
+
+						await UpdateMatchHistorySetWinFlag(db, lobby.MatchID, kv.Key, false, cancellationToken);
+					}
+					return;
+				}
+
+				// 4. Build winner groups from active, non-observer members.
                 //    Teamless players are treated individually using synthetic keys.
 				Dictionary<int, List<int>> winGroups = new();
 				foreach (var kv in members)
@@ -551,7 +665,7 @@ namespace Database
 					slotList.Add(kv.Key);
 				}
 
-				// 4. Compare winner groups by report count.
+				// 5. Compare winner groups by report count.
 				//    A unique maximum wins; ties or no winner groups fall back to
                 //    the abandoned timestamp-based resolution.
 				int? conclusiveWinningTeam = null;
@@ -575,7 +689,7 @@ namespace Database
 					}
 				}
 
-				// 5. If conclusively determined, propagate the win to the team 
+				// 6. If conclusively determined, propagate the win to the team 
 				//    and explicitly award a loss to everyone else.
 				if (conclusiveWinningTeam != null || conclusiveWinningSlot != -1)
 				{
@@ -585,13 +699,13 @@ namespace Database
 							? kv.Value.team == conclusiveWinningTeam.Value
 							: kv.Key == conclusiveWinningSlot;
 
-						await UpdateMatchHistorySetWinFlag(db, lobby.MatchID, kv.Key, isWinner);
+						await UpdateMatchHistorySetWinFlag(db, lobby.MatchID, kv.Key, isWinner, cancellationToken);
 					}
 
 					return;
 				}
 
-				// 6. No winner — determine who quit last (= winner) using the most accurate timing available.
+				// 7. No winner — determine who quit last (= winner) using the most accurate timing available.
 				//    Prefer TimePlayerAbandonedIngame (recorded the instant each player's WS dropped while
 				//    in-game) over TimeMemberLeft (recorded when the player was structurally removed from the
 				//    lobby, which can happen much later, or earlier due to a fresh-session reconnect, skewing
@@ -601,6 +715,15 @@ namespace Database
 					Console.WriteLine($"[WinnerDet]   IngameAbandon: user={_kv.Key} at={_kv.Value:O}");
 				foreach (var _kv in lobby.TimeMemberLeft)
 					Console.WriteLine($"[WinnerDet]   MemberLeft:    user={_kv.Key} at={_kv.Value:O}");
+				// 6a. In a 1v1, drop anyone who reported a loss - see BuildFallbackCandidates.
+				string strRosterType = await db.MatchHistory
+					.Where(m => m.MatchId == (long)lobby.MatchID)
+					.Select(m => m.MatchRosterType)
+					.FirstOrDefaultAsync() ?? String.Empty;
+
+				List<int> lstCandidateSlots = BuildFallbackCandidates(members, strRosterType, lobby.ReportedOutcomes);
+				Console.WriteLine($"[WinnerDet] Match={lobby.MatchID}: rosterType='{strRosterType}' reported={lobby.ReportedOutcomes.Count} candidates=[{String.Join(",", lstCandidateSlots)}]");
+
 				DateTime latestLeave = DateTime.MinValue;
 				MatchdataMemberModel? lastPlayerNullable = null;
 				int lastSlot = -1;
@@ -609,9 +732,9 @@ namespace Database
 				{
 					var model = kv.Value;
 
-					// Skip observer slots and AI/placeholder slots (user_id <= 0);
-					// they never quit the game and must not be selected as "last to leave = winner".
-					if (model.side == Constants.OBSERVER_SIDE_VALUE || model.user_id <= 0)
+					// Skips observer slots, AI/placeholder slots (user_id <= 0) and players who conceded;
+					// none of them may be selected as "last to leave = winner".
+					if (!lstCandidateSlots.Contains(kv.Key))
 						continue;
 
 					DateTime abandonTime = DateTime.MinValue;
@@ -639,6 +762,15 @@ namespace Database
 					}
 				}
 
+				// A player who exited cleanly can have no timestamp at all, and MinValue never beats the
+				// MinValue seed above. If conceding left exactly one candidate they win regardless.
+				if (lastPlayerNullable == null && lstCandidateSlots.Count == 1)
+				{
+					lastSlot = lstCandidateSlots[0];
+					lastPlayerNullable = members[lastSlot];
+					Console.WriteLine($"[WinnerDet] Match={lobby.MatchID}: sole remaining candidate slot={lastSlot} user={lastPlayerNullable.Value.user_id} has no abandon timestamp — awarding anyway.");
+				}
+
 				if (lastPlayerNullable == null)
 				{
 					Console.WriteLine($"[WinnerDet] Match={lobby.MatchID}: no valid abandon timestamps found — fully inconclusive, clearing won flags.");
@@ -647,7 +779,7 @@ namespace Database
 						if (kv.Value.side == Constants.OBSERVER_SIDE_VALUE)
 							continue;
 
-						await UpdateMatchHistorySetWinFlag(db, lobby.MatchID, kv.Key, false);
+						await UpdateMatchHistorySetWinFlag(db, lobby.MatchID, kv.Key, false, cancellationToken);
 					}
 					return;
 				}
@@ -667,21 +799,22 @@ namespace Database
 						(winningTeam != -1 && model.team == winningTeam);
 
 					Console.WriteLine($"[WinnerDet] Match={lobby.MatchID}: marking slot={kv.Key} user={model.user_id} as {(isWinner ? "WINNER" : "loser")}.");
-					await UpdateMatchHistorySetWinFlag(db, lobby.MatchID, kv.Key, isWinner);
+					await UpdateMatchHistorySetWinFlag(db, lobby.MatchID, kv.Key, isWinner, cancellationToken);
 				}
 			}
 			catch (Exception ex)
 			{
 				Console.WriteLine($"[ERROR] DetermineLobbyWinnerIfNotPresent failed: {ex.Message}");
-				SentrySdk.CaptureException(ex);
+				throw;
 			}
 		}
 
 		public static async Task UpdateMatchHistorySetWinFlag(
-	AppDbContext db,
-	ulong matchId,
-	int slotIndex,
-	bool won)
+		AppDbContext db,
+		ulong matchId,
+		int slotIndex,
+		bool won,
+		CancellationToken cancellationToken = default)
 		{
 			if (matchId == 0 || slotIndex < 0 || slotIndex > 7)
 				return;
@@ -689,7 +822,7 @@ namespace Database
 			try
 			{
 				// 1. Load the JSON for this slot
-				string? json = await _getMemberSlot(db, (long)matchId, slotIndex);
+				string? json = await _getMemberSlot(db, (long)matchId, slotIndex, cancellationToken);
 				if (string.IsNullOrEmpty(json))
 					return;
 
@@ -709,14 +842,17 @@ namespace Database
 				var setter = BuildSetter(slotIndex, updatedJson);
 
 				// 6. Execute update (single SQL UPDATE)
-				await db.MatchHistory
+				int updated = await db.MatchHistory
 					.Where(m => m.MatchId == (long)matchId)
-					.ExecuteUpdateAsync(setter);
+					.ExecuteUpdateAsync(setter, cancellationToken);
+
+				if (updated != 1)
+					throw new InvalidOperationException($"Match history entry {matchId} disappeared while its winner was being finalized.");
 			}
 			catch (Exception ex)
 			{
 				Console.WriteLine($"[ERROR] UpdateMatchHistorySetWinFlag failed: {ex.Message}");
-				SentrySdk.CaptureException(ex);
+				throw;
 			}
 		}
 
@@ -743,6 +879,7 @@ namespace Database
 						m.MapName,
 						m.MapPath,
 						m.MatchRosterType,
+						m.LobbyType,
 						m.MapOfficial,
 						m.VanillaTeams,
 						m.StartingCash,
@@ -750,6 +887,8 @@ namespace Database
 						m.TrackStats,
 						m.AllowObservers,
 						m.MaxCamHeight,
+						m.ExeCRC,
+						m.IniCRC,
 						m.MemberSlot0,
 						m.MemberSlot1,
 						m.MemberSlot2,
@@ -773,13 +912,16 @@ namespace Database
 						row.MapName,
 						row.MapPath ?? string.Empty,
 						row.MatchRosterType,
+						row.LobbyType,
 						row.MapOfficial,
 						row.VanillaTeams,
 						row.StartingCash,
 						row.LimitSuperweapons,
 						row.TrackStats,
 						row.AllowObservers,
-						row.MaxCamHeight
+						row.MaxCamHeight,
+						row.ExeCRC,
+						row.IniCRC
 					);
 
 					AddMemberIfNotNull(entry, row.MemberSlot0);
@@ -825,13 +967,16 @@ namespace Database
 						row.MapName,
 						row.MapPath ?? string.Empty,
 						row.MatchRosterType,
+						row.LobbyType,
 						row.MapOfficial,
 						row.VanillaTeams,
 						row.StartingCash,
 						row.LimitSuperweapons,
 						row.TrackStats,
 						row.AllowObservers,
-						row.MaxCamHeight
+						row.MaxCamHeight,
+						row.ExeCRC,
+						row.IniCRC
 					);
 
 					AddMemberIfNotNull(entry, row.MemberSlot0);
@@ -883,30 +1028,145 @@ namespace Database
 		}
 
 		// Called when a lobby is deleted, thats the true end of a match
-		public static async Task CommitLobbyToMatchHistory(AppDbContext db, GenOnlineService.Lobby lobby)
+		public static async Task FinalizeAndScheduleExternalPublication(
+			AppDbContext db,
+			GenOnlineService.Lobby lobby,
+			CancellationToken cancellationToken = default)
 		{
 			if (lobby.MatchID == 0)
 				return;
 
-			try
+			await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+
+			await CommitLobbyToMatchHistory(db, lobby, cancellationToken);
+			await DetermineLobbyWinnerIfNotPresent(db, lobby, cancellationToken);
+			await ScheduleExternalPublication(db, lobby.MatchID, cancellationToken);
+
+			await transaction.CommitAsync(cancellationToken);
+		}
+
+		private static async Task CommitLobbyToMatchHistory(
+			AppDbContext db,
+			GenOnlineService.Lobby lobby,
+			CancellationToken cancellationToken)
+		{
+			if (lobby.MatchID == 0)
+				return;
+
+			await db.MatchHistory
+				.Where(m => m.MatchId == (long)lobby.MatchID && !m.Finished)
+				.ExecuteUpdateAsync(s => s
+					.SetProperty(m => m.Finished, true)
+					.SetProperty(m => m.TimeFinished, DateTime.UtcNow), cancellationToken);
+
+			bool matchExists = await db.MatchHistory
+				.AnyAsync(m => m.MatchId == (long)lobby.MatchID && m.Finished, cancellationToken);
+
+			if (!matchExists)
+				throw new InvalidOperationException($"Finished match history entry {lobby.MatchID} was not found.");
+		}
+
+		private static async Task ScheduleExternalPublication(
+			AppDbContext db,
+			ulong matchId,
+			CancellationToken cancellationToken)
+		{
+			if (matchId == 0)
+				return;
+
+			bool exists = await db.ExternalPublications.AnyAsync(p => p.MatchId == (long)matchId, cancellationToken);
+			if (!exists)
 			{
-				await db.MatchHistory
-					.Where(m => m.MatchId == (long)lobby.MatchID && !m.Finished)
-					.ExecuteUpdateAsync(s => s
-						.SetProperty(m => m.Finished, true)
-						.SetProperty(m => m.TimeFinished, DateTime.UtcNow));
+				db.ExternalPublications.Add(new ExternalPublicationEntry
+				{
+					MatchId = (long)matchId,
+					NextAttemptAt = DateTime.UtcNow
+				});
+				await db.SaveChangesAsync(cancellationToken);
 			}
-			catch (Exception ex)
-			{
-				Console.WriteLine($"[ERROR] CommitLobbyToMatchHistory failed: {ex.Message}");
-				SentrySdk.CaptureException(ex);
-			}
+
+			bool publicationIsDurable = await db.MatchHistory.AnyAsync(
+				m => m.MatchId == (long)matchId && m.Finished,
+				cancellationToken);
+			publicationIsDurable &= await db.ExternalPublications.AnyAsync(
+				p => p.MatchId == (long)matchId,
+				cancellationToken);
+
+			if (!publicationIsDurable)
+				throw new InvalidOperationException($"Match history entry {matchId} could not be scheduled for external publication.");
+		}
+
+		public static async Task<List<ExternalPublicationWorkItem>> GetPendingExternalPublications(
+			AppDbContext db,
+			DateTime utcNow,
+			int maxCount,
+			CancellationToken cancellationToken)
+		{
+			List<ExternalPublicationEntry> pending = await db.ExternalPublications
+				.Where(p => p.PublishedAt == null && p.NextAttemptAt != null && p.NextAttemptAt <= utcNow)
+				.OrderBy(p => p.NextAttemptAt)
+				.ThenBy(p => p.MatchId)
+				.Take(maxCount)
+				.ToListAsync(cancellationToken);
+
+			return pending
+				.Select(item => new ExternalPublicationWorkItem(item.MatchId, item.Attempts + 1))
+				.ToList();
+		}
+
+		public static async Task MarkExternalPublicationSucceeded(
+			AppDbContext db,
+			ulong matchId,
+			int attempt,
+			CancellationToken cancellationToken)
+		{
+			if (matchId == 0)
+				throw new ArgumentOutOfRangeException(nameof(matchId));
+
+			int updated = await db.ExternalPublications
+				.Where(p => p.MatchId == (long)matchId && p.PublishedAt == null)
+				.ExecuteUpdateAsync(s => s
+					.SetProperty(p => p.PublishedAt, DateTime.UtcNow)
+					.SetProperty(p => p.NextAttemptAt, (DateTime?)null)
+					.SetProperty(p => p.Attempts, attempt)
+					.SetProperty(p => p.LastError, (string?)null), cancellationToken);
+
+			if (updated != 1)
+				throw new InvalidOperationException($"Match history entry {matchId} could not be acknowledged after external publication.");
+		}
+
+		public static async Task MarkExternalPublicationFailed(
+			AppDbContext db,
+			ulong matchId,
+			int attempt,
+			DateTime? nextAttemptAt,
+			string? errorMessage,
+			CancellationToken cancellationToken)
+		{
+			if (matchId == 0)
+				throw new ArgumentOutOfRangeException(nameof(matchId));
+
+			string? truncatedError = errorMessage;
+			if (!string.IsNullOrEmpty(truncatedError) && truncatedError.Length > 512)
+				truncatedError = truncatedError[..512];
+
+			int updated = await db.ExternalPublications
+				.Where(p => p.MatchId == (long)matchId && p.PublishedAt == null)
+				.ExecuteUpdateAsync(s => s
+					.SetProperty(p => p.NextAttemptAt, nextAttemptAt)
+					.SetProperty(p => p.Attempts, attempt)
+					.SetProperty(p => p.LastError, truncatedError), cancellationToken);
+
+			if (updated != 1)
+				throw new InvalidOperationException($"Match history entry {matchId} could not be rescheduled after publication failure.");
 		}
 
 		internal static async Task<MatchHistory_Entry?> LoadMatchHistoryEntryAsync(
-			AppDbContext db, long matchId)
+			AppDbContext db,
+			long matchId,
+			CancellationToken cancellationToken = default)
 		{
-			var row = await db.MatchHistory.FirstOrDefaultAsync(m => m.MatchId == matchId);
+			var row = await db.MatchHistory.FirstOrDefaultAsync(m => m.MatchId == matchId, cancellationToken);
 			if (row == null)
 				return null;
 
@@ -920,13 +1180,16 @@ namespace Database
 				row.MapName,
 				row.MapPath ?? string.Empty,
 				row.MatchRosterType,
+				row.LobbyType,
 				row.MapOfficial,
 				row.VanillaTeams,
 				row.StartingCash,
 				row.LimitSuperweapons,
 				row.TrackStats,
 				row.AllowObservers,
-				row.MaxCamHeight
+				row.MaxCamHeight,
+				row.ExeCRC,
+				row.IniCRC
 			);
 
 			AddMemberIfNotNull(entry, row.MemberSlot0);
